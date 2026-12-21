@@ -33,3 +33,15 @@ fallthrough = true
 [triggers]
 # Reminder sweep every 15 minutes.
 crons = ["*/15 * * * *"]
+
+# Branch builds run `wrangler preview`, which does not inherit production vars or bindings.
+# The preview database is separate so a preview cannot read or change live sign-ups.
+[previews.vars]
+APP_NAME = "Shift Shaper"
+BASE_URL = ""
+MAIL_FROM = "Shift Shaper <shifts@shiftshaper.io>"
+TURNSTILE_SITE_KEY = "0x4AAAAAAG7IT1MEBnyFEbcI"
+
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "shifty-preview"
