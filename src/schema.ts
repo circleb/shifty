@@ -32,6 +32,11 @@ async function migrate(db: D1Database): Promise<void> {
   await addColumn(db, "claims", "email_verified INTEGER NOT NULL DEFAULT 0", "email_verified");
   await addColumn(db, "claims", "verify_token_hash TEXT", "verify_token_hash");
 
+  await db.prepare("CREATE INDEX IF NOT EXISTS idx_sheets_admin_hash ON sheets (admin_token_hash)").run();
+  await db.prepare("CREATE INDEX IF NOT EXISTS idx_sheets_created ON sheets (created_at)").run();
+  await db.prepare("CREATE INDEX IF NOT EXISTS idx_claims_cancel_hash ON claims (cancel_token_hash)").run();
+  await db.prepare("CREATE INDEX IF NOT EXISTS idx_claims_verify_hash ON claims (verify_token_hash)").run();
+
   const sheets = await db.prepare("SELECT id, admin_token FROM sheets WHERE admin_token_hash IS NULL").all<{ id: string; admin_token: string }>();
   for (const row of sheets.results) {
     const digest = await hashToken(row.admin_token);
