@@ -31,7 +31,7 @@ Email is skipped locally unless you create a `.dev.vars` file containing `RESEND
 
 ## Deploy
 
-Workers Builds runs `npx wrangler deploy`. The Worker in `wrangler.toml` stays named `shifty`, because that is the Worker already connected to this build, and the D1 database is named `shifty` so later deploys reuse it. `database_id` is left unset on purpose: a placeholder id makes the deploy fail. The public name and origin are the vars below.
+Workers Builds runs `npx wrangler deploy`. The Worker in `wrangler.toml` stays named `shifty`, because that is the Worker already connected to this build, and the D1 database is named `shifty` so later deploys reuse it. Production `database_id` is left unset on purpose: a placeholder id makes the deploy fail. Branch builds run `npx wrangler preview` and use the separate `shifty-preview` database, which needs its `database_id` in the preview block. The public name and origin are the vars below.
 
 - `APP_NAME` is `Shift Shaper`, shown in the page header.
 - `BASE_URL` is `https://shiftshaper.io`. Reminder emails use it for cancel links.

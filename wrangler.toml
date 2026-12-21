@@ -45,3 +45,4 @@ TURNSTILE_SITE_KEY = "0x4AAAAAAG7IT1MEBnyFEbcI"
 [[previews.d1_databases]]
 binding = "DB"
 database_name = "shifty-preview"
+database_id = "6355e258-8e53-416f-ba71-282748b04558"
