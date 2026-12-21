@@ -1,13 +1,16 @@
 -- Times are stored as Unix seconds (UTC). The sheet's tz is used for display and for generating slots.
+-- Admin and cancel tokens are stored only as SHA-256 hashes.
 
 CREATE TABLE IF NOT EXISTS sheets (
-  id          TEXT PRIMARY KEY,          -- public id in the share link
-  admin_token TEXT NOT NULL UNIQUE,      -- secret in the admin link
-  title       TEXT NOT NULL,
-  note        TEXT NOT NULL DEFAULT '',
-  tz          TEXT NOT NULL,
-  ranges_json TEXT NOT NULL,             -- the ranges the admin entered, kept for reference
-  created_at  INTEGER NOT NULL
+  id               TEXT PRIMARY KEY,
+  admin_token      TEXT NOT NULL UNIQUE,
+  admin_token_hash TEXT,
+  title            TEXT NOT NULL,
+  note             TEXT NOT NULL DEFAULT '',
+  tz               TEXT NOT NULL,
+  ranges_json      TEXT NOT NULL,
+  recovery_email   TEXT,
+  created_at       INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS slots (
@@ -24,9 +27,26 @@ CREATE TABLE IF NOT EXISTS claims (
   slot_id           TEXT NOT NULL UNIQUE REFERENCES slots(id),
   name              TEXT NOT NULL,
   email             TEXT,
-  remind_before_min INTEGER NOT NULL DEFAULT 0,   -- 0 = none, 120 = 2 hours, 1440 = 1 day
+  email_verified    INTEGER NOT NULL DEFAULT 0,
+  verify_token_hash TEXT,
+  remind_before_min INTEGER NOT NULL DEFAULT 0,
   cancel_token      TEXT NOT NULL UNIQUE,
+  cancel_token_hash TEXT,
   reminded_at       INTEGER,
   created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_claims_reminders ON claims (reminded_at, remind_before_min);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key          TEXT PRIMARY KEY,
+  window_start INTEGER NOT NULL,
+  count        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id         TEXT PRIMARY KEY,
+  sheet_id   TEXT,
+  action     TEXT NOT NULL,
+  ip         TEXT,
+  created_at INTEGER NOT NULL
+);

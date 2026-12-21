@@ -4,10 +4,14 @@ import { escapeHtml } from "./util";
 // so nothing a volunteer types is ever interpreted as HTML.
 
 const CSS = String.raw`
+@font-face{font-family:"Bricolage Grotesque";src:url("/fonts/bricolage.ttf") format("truetype");font-weight:700;font-display:swap}
+@font-face{font-family:"Instrument Sans";src:url("/fonts/instrument.ttf") format("truetype");font-weight:500;font-display:swap}
+@font-face{font-family:"DM Mono";src:url("/fonts/dm-mono.ttf") format("truetype");font-weight:400;font-display:swap}
 :root{--bg:#F3F6FA;--surface:#FFFFFF;--ink:#14213D;--muted:#58647E;--line:#D8E0EB;--accent:#FFC53D;--accent-ink:#14213D;--hl:#FFD866;--danger:#B3261E;--ok:#1F7A4D;--focus:#2457D6;
 --display:"Bricolage Grotesque","Avenir Next","Segoe UI",system-ui,sans-serif;--body:"Instrument Sans","Segoe UI",system-ui,sans-serif;--mono:"DM Mono",ui-monospace,Menlo,monospace}
 @media (prefers-color-scheme:dark){:root{--bg:#0E1526;--surface:#172039;--ink:#E8EEFA;--muted:#9AA8C6;--line:#2A3657;--hl:rgba(255,197,61,.38);--danger:#FF8A80;--ok:#6FD3A0;--focus:#8FB0FF;color-scheme:dark}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 var(--body);padding:24px max(16px,env(safe-area-inset-right)) 56px max(16px,env(safe-area-inset-left))}
 .wrap{max-width:720px;margin:0 auto}
 .top{margin-bottom:24px}
@@ -88,6 +92,41 @@ function api(path, opts) {
 function post(path, body) {
   return api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
 }
+var turnstileToken = '';
+var turnstileWidget = null;
+var turnstileRequired = false;
+var pageNonce = (document.currentScript && document.currentScript.nonce) || '';
+function resetTurnstile() {
+  turnstileToken = '';
+  if (window.turnstile && turnstileWidget !== null) window.turnstile.reset(turnstileWidget);
+}
+function loadTurnstile(host, action) {
+  return api('/api/config').then(function (cfg) {
+    turnstileRequired = Boolean(cfg.turnstileSiteKey);
+    if (!cfg.turnstileSiteKey || !host) return cfg;
+    return new Promise(function (resolve, reject) {
+      function render() {
+        if (!window.turnstile || typeof window.turnstile.render !== 'function') return;
+        turnstileWidget = window.turnstile.render(host, {
+          sitekey: cfg.turnstileSiteKey,
+          action: action,
+          callback: function (token) { turnstileToken = token; },
+          'expired-callback': function () { turnstileToken = ''; },
+          'error-callback': function () { turnstileToken = ''; }
+        });
+        resolve(cfg);
+      }
+      if (window.turnstile && typeof window.turnstile.render === 'function') { render(); return; }
+      var s = document.createElement('script');
+      s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      s.async = true;
+      if (pageNonce) s.nonce = pageNonce;
+      s.onload = render;
+      s.onerror = function () { reject(new Error('Could not load the person check.')); };
+      document.head.appendChild(s);
+    });
+  });
+}
 var fmtCache = {};
 function fmt(tz, opts) {
   var key = tz + JSON.stringify(opts);
@@ -127,7 +166,7 @@ function forgetShift(sheetId, token) {
 }
 `;
 
-function shell(appName: string, title: string, body: string, js: string): string {
+function shell(appName: string, title: string, body: string, js: string, nonce: string): string {
   const name = escapeHtml(appName);
   return `<!doctype html>
 <html lang="en">
@@ -136,15 +175,14 @@ function shell(appName: string, title: string, body: string, js: string): string
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>${escapeHtml(title)}</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600&family=DM+Mono:wght@400;500&display=swap">
-<style>${CSS}</style>
+<style nonce="${nonce}">${CSS}</style>
 </head>
 <body>
 <div class="wrap">
 <header class="top"><a class="brand" href="/">${name}</a></header>
 ${body}
 </div>
-<script>${COMMON_JS}
+<script nonce="${nonce}">${COMMON_JS}
 ${js}</script>
 </body>
 </html>`;
@@ -159,11 +197,14 @@ const CREATE_BODY = String.raw`
   <form id="f" novalidate>
     <label for="title">Name<input id="title" maxlength="80" placeholder="Grandma and Grandpa shifts" autocomplete="off"></label>
     <label for="note">Note for volunteers (optional)<textarea id="note" maxlength="500" rows="2" placeholder="Anything people should know before they sign up"></textarea></label>
+    <label for="recovery">Recovery email (optional)<input id="recovery" type="email" maxlength="120" autocomplete="email" placeholder="Sends the admin link if email is set up"></label>
+    <label for="createKey" id="createKeyLabel" hidden>Create key<input id="createKey" maxlength="200" autocomplete="off"></label>
     <label for="tz">Timezone<select id="tz"></select></label>
     <h2>Ranges</h2>
     <div id="ranges"></div>
     <button type="button" class="btn" id="addRange">Add another range</button>
     <p id="preview" class="preview" aria-live="polite"></p>
+    <div id="turnstileHost"></div>
     <p id="err" class="err" role="alert"></p>
     <button class="btn primary" id="go" type="submit">Create sheet</button>
   </form>
@@ -252,7 +293,7 @@ $('#f').addEventListener('submit', function (e) {
   err.textContent = '';
   if (!$('#title').value.trim()) { err.textContent = 'Give the sheet a name.'; $('#title').focus(); return; }
   go.disabled = true; go.textContent = 'Creating...';
-  post('/api/sheets', { title: $('#title').value, note: $('#note').value, tz: $('#tz').value, ranges: collect() })
+  post('/api/sheets', { title: $('#title').value, note: $('#note').value, recoveryEmail: $('#recovery').value, createKey: $('#createKey').value, turnstile: turnstileToken, tz: $('#tz').value, ranges: collect() })
     .then(function (d) {
       $('#shareRow').appendChild(linkRow(d.shareUrl));
       $('#adminRow').appendChild(linkRow(d.adminUrl));
@@ -260,14 +301,17 @@ $('#f').addEventListener('submit', function (e) {
       $('#setup').hidden = true; $('#done').hidden = false;
       window.scrollTo(0, 0);
     })
-    .catch(function (x) { err.textContent = x.message; go.disabled = false; go.textContent = 'Create sheet'; });
+    .catch(function (x) { err.textContent = x.message; go.disabled = false; go.textContent = 'Create sheet'; resetTurnstile(); });
 });
 
 addRange();
+loadTurnstile($('#turnstileHost'), 'create').then(function (cfg) {
+  if (cfg && cfg.createKeyRequired) $('#createKeyLabel').hidden = false;
+}).catch(function () {});
 `;
 
-export function createPage(appName: string): string {
-  return shell(appName, `${appName}`, CREATE_BODY, CREATE_JS);
+export function createPage(appName: string, nonce: string): string {
+  return shell(appName, `${appName}`, CREATE_BODY, CREATE_JS, nonce);
 }
 
 // ---------- volunteer ----------
@@ -279,6 +323,7 @@ const VOLUNTEER_BODY = String.raw`
   <p id="tzNote" class="muted small"></p>
   <div id="banner" class="banner" hidden></div>
   <p id="err" class="err" role="alert"></p>
+  <div id="turnstileHost"></div>
   <div id="days"></div>
 </main>
 <dialog id="dlg">
@@ -294,7 +339,7 @@ const VOLUNTEER_BODY = String.raw`
         <option value="1440">1 day before</option>
       </select>
     </label>
-    <p class="hint">Add an email to get a confirmation and a reminder.</p>
+    <p class="hint">Add an email to get a confirmation and a reminder. We send a link to confirm the address first.</p>
     <input class="hp" id="cWebsite" name="website" tabindex="-1" autocomplete="off" aria-hidden="true">
     <p id="dlgErr" class="err" role="alert"></p>
     <div class="row">
@@ -428,7 +473,7 @@ function claim(slot, fields, remember) {
   errEl.textContent = '';
   post('/api/s/' + pid + '/claim', {
     slotId: slot.id, name: fields.name, email: fields.email,
-    remind: fields.remind, website: remember ? $('#cWebsite').value : ''
+    remind: fields.remind, website: remember ? $('#cWebsite').value : '', turnstile: turnstileToken
   }).then(function (d) {
     mine[slot.id] = d.cancelToken; saveMine();
     if (remember) {
@@ -439,7 +484,8 @@ function claim(slot, fields, remember) {
     var b = $('#banner');
     b.textContent = '';
     b.appendChild(document.createTextNode('You are signed up for ' + dayLabel(slot.start, data.tz) + ', ' + rangeLabel(slot.start, slot.end, data.tz) + '. '));
-    if (d.emailed) b.appendChild(document.createTextNode('A confirmation is on its way to your email. '));
+    if (d.verifySent) b.appendChild(document.createTextNode('Check your email and confirm the address to get a confirmation and any reminder. '));
+    else if (d.needsConfirm) b.appendChild(document.createTextNode('Save the cancel link below. A confirmation email was not sent. '));
     b.appendChild(el('a', { href: '/c/' + d.cancelToken, text: 'Cancel this shift' }));
     b.hidden = false;
     window.scrollTo(0, 0);
@@ -447,13 +493,25 @@ function claim(slot, fields, remember) {
   }).catch(function (x) {
     errEl.textContent = x.message;
     if (/just took/.test(x.message)) refresh();
-  }).then(function () { claiming = false; if (go) go.disabled = false; });
+  }).then(function () { claiming = false; if (go) go.disabled = false; resetTurnstile(); });
+}
+function waitForTurnstileToken() {
+  if (!turnstileRequired || turnstileToken) return Promise.resolve();
+  return new Promise(function (resolve) {
+    var start = Date.now();
+    var timer = setInterval(function () {
+      if (turnstileToken || Date.now() - start > 8000) { clearInterval(timer); resolve(); }
+    }, 100);
+  });
 }
 function take(slot) {
   if (claiming) return;
   var first = loadFirst();
   if (first && followsHeld(slot)) {
-    claim(slot, { name: first.name, email: '', remind: 0 }, false);
+    waitForTurnstileToken().then(function () {
+      if (turnstileRequired && !turnstileToken) { openForm(slot); return; }
+      claim(slot, { name: first.name, email: '', remind: 0 }, false);
+    });
     return;
   }
   openForm(slot);
@@ -478,10 +536,11 @@ document.addEventListener('visibilitychange', function () { if (!document.hidden
 window.addEventListener('pageshow', function (e) { if (e.persisted) refresh(); });
 loadMine();
 refresh();
+loadTurnstile($('#turnstileHost'), 'claim').catch(function () {});
 `;
 
-export function volunteerPage(appName: string): string {
-  return shell(appName, appName, VOLUNTEER_BODY, VOLUNTEER_JS);
+export function volunteerPage(appName: string, nonce: string): string {
+  return shell(appName, appName, VOLUNTEER_BODY, VOLUNTEER_JS, nonce);
 }
 
 // ---------- admin ----------
@@ -495,6 +554,11 @@ const ADMIN_BODY = String.raw`
   <div class="stats" id="stats"></div>
   <p id="err" class="err" role="alert"></p>
   <div id="days"></div>
+  <h2>Admin link</h2>
+  <p class="muted small">Replace this admin link if it may have been shared. The old link stops working.</p>
+  <div id="newAdmin"></div>
+  <button type="button" class="btn" id="rotate">Replace admin link</button>
+  <button type="button" class="btn" id="backup">Download a backup</button>
   <h2>Delete this sheet</h2>
   <p class="muted small">This removes the sheet, every slot and every sign-up. It can't be undone.</p>
   <button type="button" class="btn danger" id="del">Delete sheet</button>
@@ -524,7 +588,7 @@ function render() {
       var li = el('li', { class: 'slot' + (s.end <= data.now ? ' past' : '') });
       li.appendChild(el('span', { class: 'when', text: rangeLabel(s.start, s.end, data.tz) }));
       if (s.name) {
-        var detail = s.name + (s.email ? ' (' + s.email + ', ' + remindText(s.remind) + ')' : '');
+        var detail = s.name + (s.email ? ' (' + s.email + (s.verified ? '' : ', email not confirmed') + ', ' + remindText(s.remind) + ')' : '');
         li.appendChild(el('span', { class: 'who', text: detail }));
         li.appendChild(el('button', { type: 'button', class: 'btn small', text: 'Clear', onclick: function () { clearSlot(s); } }));
       } else {
@@ -552,12 +616,30 @@ $('#del').addEventListener('click', function () {
   post('/api/a/' + token + '/delete').then(function () { location.href = '/'; }).catch(function (e) { $('#err').textContent = e.message; });
 });
 
+$('#rotate').addEventListener('click', function () {
+  post('/api/a/' + token + '/rotate', {}).then(function (d) {
+    token = d.adminUrl.split('/').pop();
+    history.replaceState(null, '', '/a/' + token);
+    var box = $('#newAdmin'); box.textContent = ''; box.appendChild(linkRow(d.adminUrl));
+  }).catch(function (e) { $('#err').textContent = e.message; });
+});
+
+$('#backup').addEventListener('click', function () {
+  if (!data) return;
+  var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'shift-sheet-backup.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+
 document.addEventListener('visibilitychange', function () { if (!document.hidden) load(); });
 load();
 `;
 
-export function adminPage(appName: string): string {
-  return shell(appName, `${appName} admin`, ADMIN_BODY, ADMIN_JS);
+export function adminPage(appName: string, nonce: string): string {
+  return shell(appName, `${appName} admin`, ADMIN_BODY, ADMIN_JS, nonce);
 }
 
 // ---------- cancel ----------
@@ -598,6 +680,31 @@ $('#cancel').addEventListener('click', function () {
 });
 `;
 
-export function cancelPage(appName: string): string {
-  return shell(appName, `${appName} shift`, CANCEL_BODY, CANCEL_JS);
+export function cancelPage(appName: string, nonce: string): string {
+  return shell(appName, `${appName} shift`, CANCEL_BODY, CANCEL_JS, nonce);
+}
+
+const VERIFY_BODY = String.raw`
+<main>
+  <h1>Confirm your email</h1>
+  <p class="lead">Confirm this address to get a sign-up confirmation and any reminder you asked for.</p>
+  <p id="err" class="err" role="alert"></p>
+  <button type="button" class="btn primary" id="confirm">Confirm email</button>
+  <p id="done" class="muted" hidden>This email is confirmed.</p>
+</main>
+`;
+
+const VERIFY_JS = String.raw`
+var token = location.pathname.split('/')[2];
+$('#confirm').addEventListener('click', function () {
+  var b = $('#confirm'); b.disabled = true;
+  post('/api/v/' + token + '/confirm', {}).then(function () {
+    b.hidden = true;
+    $('#done').hidden = false;
+  }).catch(function (e) { $('#err').textContent = e.message; b.disabled = false; });
+});
+`;
+
+export function verifyPage(appName: string, nonce: string): string {
+  return shell(appName, `Confirm email`, VERIFY_BODY, VERIFY_JS, nonce);
 }
