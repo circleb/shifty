@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS sheets (
   recovery_email   TEXT,
   created_at       INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_sheets_admin_hash ON sheets (admin_token_hash);
+CREATE INDEX IF NOT EXISTS idx_sheets_created ON sheets (created_at);
 
 CREATE TABLE IF NOT EXISTS slots (
   id        TEXT PRIMARY KEY,
@@ -36,6 +38,8 @@ CREATE TABLE IF NOT EXISTS claims (
   created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_claims_reminders ON claims (reminded_at, remind_before_min);
+CREATE INDEX IF NOT EXISTS idx_claims_cancel_hash ON claims (cancel_token_hash);
+CREATE INDEX IF NOT EXISTS idx_claims_verify_hash ON claims (verify_token_hash);
 
 CREATE TABLE IF NOT EXISTS rate_limits (
   key          TEXT PRIMARY KEY,

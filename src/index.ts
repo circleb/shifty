@@ -75,8 +75,8 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     if (/^\/v\/[a-z0-9]+$/.test(path)) return htmlResponse(verifyPage(env.APP_NAME, nonce), nonce);
     if (path === "/api/config") return json({ turnstileSiteKey: env.TURNSTILE_SITE_KEY || "", createKeyRequired: Boolean(env.CREATE_KEY) });
     if ((m = path.match(/^\/api\/s\/([a-z0-9]+)$/))) return publicSheet(env, m[1]);
-    if ((m = path.match(/^\/api\/a\/([a-z0-9]+)$/))) return adminSheet(env, m[1], origin);
-    if ((m = path.match(/^\/api\/c\/([a-z0-9]+)$/))) return claimInfo(env, m[1]);
+    if ((m = path.match(/^\/api\/a\/([a-z0-9]+)$/))) return adminSheet(req, env, m[1], origin);
+    if ((m = path.match(/^\/api\/c\/([a-z0-9]+)$/))) return claimInfo(req, env, m[1]);
   }
 
   if (req.method === "POST") {
@@ -93,7 +93,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   }
 
   if (path.startsWith("/api/")) throw new HttpError(404, "Not found.");
-  return new Response("Not found", { status: 404, headers: { "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" } });
+  return json({ error: "Not found." }, 404);
 }
 
 function allowedOrigins(env: Env, url: URL): string[] {
@@ -104,15 +104,23 @@ function allowedOrigins(env: Env, url: URL): string[] {
 
 async function rateLimit(env: Env, key: string, limit: number, windowSec: number): Promise<void> {
   const now = nowSec();
+  // Prefer an atomic bump inside the open window so parallel requests cannot all pass a stale count.
+  const bumped = await env.DB.prepare(
+    "UPDATE rate_limits SET count = count + 1 WHERE key = ? AND ? - window_start < ? AND count < ?",
+  )
+    .bind(key, now, windowSec, limit)
+    .run();
+  if (bumped.meta.changes) return;
+
   const row = await env.DB.prepare("SELECT window_start, count FROM rate_limits WHERE key = ?").bind(key).first<{ window_start: number; count: number }>();
-  if (!row || now - row.window_start >= windowSec) {
-    await env.DB.prepare("INSERT INTO rate_limits (key, window_start, count) VALUES (?, ?, 1) ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = 1")
-      .bind(key, now)
-      .run();
-    return;
+  if (row && now - row.window_start < windowSec && row.count >= limit) {
+    throw new HttpError(429, "Too many requests. Wait a bit and try again.");
   }
-  if (row.count >= limit) throw new HttpError(429, "Too many requests. Wait a bit and try again.");
-  await env.DB.prepare("UPDATE rate_limits SET count = count + 1 WHERE key = ?").bind(key).run();
+  await env.DB.prepare(
+    "INSERT INTO rate_limits (key, window_start, count) VALUES (?, ?, 1) ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = 1",
+  )
+    .bind(key, now)
+    .run();
 }
 
 async function requireTurnstile(req: Request, env: Env, token: unknown, action: string): Promise<void> {
@@ -316,7 +324,9 @@ async function confirmEmail(req: Request, env: Env, ctx: ExecutionContext, token
   return json({ ok: true, title: row.title });
 }
 
-async function claimInfo(env: Env, token: string): Promise<Response> {
+async function claimInfo(req: Request, env: Env, token: string): Promise<Response> {
+  await rateLimit(env, `cancelinfo:${clientIp(req)}`, 60, 3600);
+  if (!TOKEN_RE.test(token)) throw new HttpError(404, "This shift was already cancelled, or the link is wrong.");
   const digest = await hashToken(token);
   const row = await env.DB.prepare(
     `SELECT c.name, s.starts_at, s.ends_at, sh.title, sh.tz, sh.id AS sheet_id
@@ -332,6 +342,7 @@ async function claimInfo(env: Env, token: string): Promise<Response> {
 async function cancelClaim(req: Request, env: Env, token: string): Promise<Response> {
   await rateLimit(env, `cancel:${clientIp(req)}`, 30, 3600);
   await readJson(req);
+  if (!TOKEN_RE.test(token)) throw new HttpError(404, "This shift was already cancelled, or the link is wrong.");
   const digest = await hashToken(token);
   const res = await env.DB.prepare("DELETE FROM claims WHERE cancel_token_hash = ?").bind(digest).run();
   if (!res.meta.changes) throw new HttpError(404, "This shift was already cancelled, or the link is wrong.");
@@ -341,13 +352,16 @@ async function cancelClaim(req: Request, env: Env, token: string): Promise<Respo
 // ---------- admin ----------
 
 async function sheetByAdmin(env: Env, token: string): Promise<SheetRow> {
+  if (!TOKEN_RE.test(token)) throw new HttpError(404, "This admin link isn't valid.");
   const digest = await hashToken(token);
   const sheet = await env.DB.prepare("SELECT id, title, note, tz FROM sheets WHERE admin_token_hash = ?").bind(digest).first<SheetRow>();
   if (!sheet) throw new HttpError(404, "This admin link isn't valid.");
   return sheet;
 }
 
-async function adminSheet(env: Env, token: string, origin: string): Promise<Response> {
+async function adminSheet(req: Request, env: Env, token: string, origin: string): Promise<Response> {
+  await rateLimit(env, `adminread:${clientIp(req)}`, 120, 3600);
+  if (!TOKEN_RE.test(token)) throw new HttpError(404, "This admin link isn't valid.");
   const sheet = await sheetByAdmin(env, token);
   const { results } = await env.DB.prepare(
     `SELECT s.id, s.starts_at, s.ends_at, c.name, c.email, c.email_verified, c.remind_before_min
