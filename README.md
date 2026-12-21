@@ -10,14 +10,14 @@ Stack: one Cloudflare Worker (TypeScript, no framework), D1 (SQLite) for storage
 1. Name the sheet, set the timezone, add an optional note.
 2. Add ranges. Each one has a start date and time, a finish date and time, and a slot length. Slots run back to back across that whole span, including overnight. Time left over at the end, shorter than one slot, is not a slot.
 3. A live preview shows how many slots the ranges make. Create the sheet.
-4. You get a public share link (`/s/<id>`) and a private admin link (`/a/<token>`).
+4. You get a public share link (`/s/<id>`) and a private admin link (`/a/<token>`). An optional recovery email receives that admin link when mail is configured.
 
 **Volunteer** (`/s/<id>`)
 1. See upcoming slots grouped by day. Taken slots show the first name used.
-2. The first Take it asks for a name, and optionally an email and a reminder (2 hours or 1 day before). A later slot that starts exactly when a shift they still hold ends is taken with one click, using only that first name. If they skip a slot, Take it opens the form again, filled in from the first sign-up, and they can change any of it. Later edits do not replace what the first sign-up saved.
-3. Cancel from the banner, from the sheet on the same device, or from the link in the confirmation email (`/c/<token>`).
+2. The first Take it asks for a name, and optionally an email and a reminder (2 hours or 1 day before). An email has to be confirmed from the link we send before a confirmation or reminder goes out. A later slot that starts exactly when a shift they still hold ends is taken with one click, using only that first name. If they skip a slot, Take it opens the form again, filled in from the first sign-up, and they can change any of it. Later edits do not replace what the first sign-up saved.
+3. Cancel from the banner, from the sheet on the same device, or from the link in the email that asks you to confirm the address (`/c/<token>`).
 
-**Admin view** (`/a/<token>`): see every slot with name, email and reminder choice, clear a sign-up, copy the share link, delete the sheet.
+**Admin view** (`/a/<token>`): see every slot with name, email and reminder choice, clear a sign-up, copy the share link, download a backup, replace the admin link, delete the sheet.
 
 ## Run locally
 
@@ -31,7 +31,7 @@ Email is skipped locally unless you create a `.dev.vars` file containing `RESEND
 
 ## Deploy
 
-Workers Builds runs `npx wrangler deploy`. The Worker in `wrangler.toml` stays named `shifty`, because that is the Worker already connected to this build, and the D1 database is named `shifty` so later deploys reuse it. `database_id` is left unset on purpose: a placeholder id makes the deploy fail. The public name and origin are the vars below.
+Workers Builds runs `npx wrangler deploy`. The Worker in `wrangler.toml` stays named `shifty`, because that is the Worker already connected to this build, and the D1 database is named `shifty` so later deploys reuse it. Production `database_id` is left unset on purpose: a placeholder id makes the deploy fail. Branch builds run `npx wrangler preview` and use the separate `shifty-preview` database, which needs its `database_id` in the preview block. The public name and origin are the vars below.
 
 - `APP_NAME` is `Shift Shaper`, shown in the page header.
 - `BASE_URL` is `https://shiftshaper.io`. Reminder emails use it for cancel links.
@@ -41,7 +41,12 @@ Email (optional but needed for confirmations and reminders):
 
 ```bash
 npx wrangler secret put RESEND_API_KEY
+npx wrangler secret put TURNSTILE_SECRET
+npx wrangler secret put CREATE_KEY
+npx wrangler secret put RECOVERY_KEY
 ```
+
+`TURNSTILE_SITE_KEY` is the public site key in `wrangler.toml`. `TURNSTILE_SECRET` is the matching Worker secret. `CREATE_KEY` and `RECOVERY_KEY` are optional. Without them, sheet creation stays open apart from the rate limit and Turnstile, and lost admin links cannot be recovered except from the recovery email saved on that sheet.
 
 To deploy from your own machine: `npx wrangler login`, then `npm run deploy`.
 
@@ -51,9 +56,9 @@ To deploy from your own machine: `npx wrangler login`, then `npm run deploy`.
 - **Times** are stored as UTC seconds. Each range is a start instant and a finish instant in the sheet's timezone, including daylight saving changes. Slots tile that span. Every viewer sees times in the sheet's timezone, and the page says which one.
 - **Limits:** 10 ranges per sheet, 62 days per range, 1,500 slots per sheet.
 - **Privacy.** Volunteers see first names on taken slots, never emails. Only the admin link shows emails. Page data is inserted with `textContent`, so a name can't inject HTML.
-- **Admin link is the only credential.** Anyone who has it can manage the sheet. There is no recovery if it is lost.
-- **Reminders.** The cron runs every 15 minutes, sends anything due, and only marks it sent after Resend accepts it, so a failed send retries on the next sweep. If someone signs up inside their reminder window, the reminder goes out on the next sweep.
-- **Spam.** There is a honeypot field and input validation. There is no rate limiting. Add a Cloudflare rate limiting rule on `/api/*` before sharing widely.
+- **Admin link is the only credential.** Anyone who has it can manage the sheet. The database stores only a hash of that link. The admin page can replace the link. If `RECOVERY_KEY` is set, `POST /api/recover` with that key issues a new admin link for every sheet.
+- **Reminders.** The cron runs every 15 minutes, sends anything due to a confirmed email, and only marks it sent after Resend accepts it, so a failed send retries on the next sweep.
+- **Spam.** Writes are rate-limited. Sheet creation and claims also require Turnstile when `TURNSTILE_SECRET` is set. If `CREATE_KEY` is set, creating a sheet requires that key.
 
 ## API
 
@@ -65,9 +70,12 @@ To deploy from your own machine: `npx wrangler login`, then `npm run deploy`.
 | POST | `/api/s/:id/claim` | Take a slot (`slotId`, `name`, `email?`, `remind`) |
 | GET | `/api/c/:token` | Details for a sign-up |
 | POST | `/api/c/:token/cancel` | Cancel a sign-up |
+| POST | `/api/v/:token/confirm` | Confirm the email on a sign-up |
 | GET | `/api/a/:token` | Admin view with all sign-ups |
 | POST | `/api/a/:token/clear` | Clear one sign-up (`slotId`) |
+| POST | `/api/a/:token/rotate` | Replace the admin link |
 | POST | `/api/a/:token/delete` | Delete the sheet |
+| POST | `/api/recover` | Issue new admin links (`key`), only when `RECOVERY_KEY` is set |
 
 The iMessage app can be another client of this same API.
 
@@ -81,4 +89,4 @@ The iMessage app can be another client of this same API.
 
 ## What was tested
 
-Run locally with `wrangler dev` and a local D1: slot generation across the November 2026 daylight saving change, overnight windows, the full create, claim, cancel and admin flow, a 409 on double-claiming, input validation, the honeypot, and that the reminder sweep selects the right claim and leaves it unsent when delivery fails. The pages were smoke-tested in jsdom. Real email delivery through Resend and the Cloudflare deploy itself have not been tested.
+Run locally with `wrangler dev` and a local D1: create, claim, one-click next shift, cancel, admin replace-link and backup, hashed-token migration of older links, security headers, Turnstile rejection without a token, and the create rate limit. Real email delivery through Resend has not been tested.
